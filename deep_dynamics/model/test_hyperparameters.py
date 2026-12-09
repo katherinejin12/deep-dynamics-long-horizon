@@ -64,7 +64,7 @@ def test_hyperparams(model_cfg, log_wandb):
         model = string_to_model[param_dict["MODEL"]["NAME"]](param_dict, eval=True)
         try:
             model_file = sorted(os.listdir("../output/{}/{}".format(model_name, dir)), key=numbers)[-1]
-            model.load_state_dict(torch.load(os.path.join("../output/{}/{}".format(model_name, dir), model_file)))
+            model.load_state_dict(torch.load(os.path.join("../output/{}/{}".format(model_name, dir), model_file), map_location="cpu"))
         except:
             continue
         test_data_loader = torch.utils.data.DataLoader(test_dataset, batch_size=1, shuffle=False)

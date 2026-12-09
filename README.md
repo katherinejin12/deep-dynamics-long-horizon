@@ -1,118 +1,141 @@
-# Deep Dynamics
+# Long-Horizon Rollouts of Deep Dynamics
 
-Deep Dynamics is a physics-constrained neural network (PCNN) designed to model the complex dynamics observed in a high-speed, competitive racing environment. Using a historical horizon of the vehicle's state and control inputs, Deep Dynamics learns to produce accurate coefficient estimates for a dynamic single-track model that best describes the vehicle's motion. Specifically, this includes Pacejka Magic Formula coefficients for the front and rear wheels, coefficients for a linear drivetrain model, and the vehicle's moment of inertia. The Physics Guard layer ensures that estimated coefficients always lie within their physically-meaningful range, determined by the meaning behind each coefficient.
+UCI 221 course project. We reproduce **Deep Dynamics** (Chrosniak et al., RA-L 2024), a physics-constrained
+network that estimates the coefficients of a dynamic single-track model, and study its **long-horizon rollouts**
+(1000 steps, 40 s), where the model is fed its own predictions. We compare three training methods that target the
+mismatch between true training histories and self-fed rollout histories:
 
-## Installation
+1. **Noise injection**: random-walk noise on the input history (Sanchez-Gonzalez et al., 2020)
+2. **Pushforward training**: train on the model's own rollout without gradient through it (Brandstetter et al., 2022)
+3. **Rollout training**: train on the model's own rollout with gradient through every step
 
-It is recommended to create a new conda environment:
+The code builds on the [official Deep Dynamics repository](https://github.com/linklab-uva/deep-dynamics); its
+original documentation (data format, configs, MPC, hyperparameter tuning) is in [`README_upstream.md`](README_upstream.md).
+
+---
+
+## 1. Setup
 
 ```
 conda create --name deep_dynamics python=3.10
 conda activate deep_dynamics
-```
-
-To install Deep Dynamics:
-
-```
-git clone git@github.com:linklab-uva/deep-dynamics.git
-cd deep-dynamics/
 pip install -e .
+pip install scipy
 ```
 
-## Processing Data
+Versions used for the results: Python 3.10.22, torch 2.14.1, numpy 2.2.6, scipy 1.15.3, scikit-learn 1.7.2,
+matplotlib 3.10.9, wandb 0.31.0, ray 2.60.0. All experiments ran on a laptop CPU (Apple silicon, no GPU).
 
-Data collected from the [Bayesrace vehicle dynamics simulator](https://github.com/jainachin/bayesrace) and the AV-21 full-scale autonomous racecar competing in the [Indy Autonomous Challenge](https://www.indyautonomouschallenge.com/) run by the [Cavalier Autonomous Racing Team](https://autonomousracing.dev/) is provided for training and testing.
+Training logs to [Weights & Biases](https://wandb.ai) with `--log_wandb`. The logs are optional for training, but `report_cost_table.py` reads the training times from the local `wandb/` folder.
 
-Bayesrace:
-```
-1. deep_dynamics/data/DYN-PP-ETHZ.npz
-2. deep_dynamics/data/DYN-PP-ETHZMobil.npz
-```
+**All commands below are run from `deep_dynamics/model/`**: the scripts use paths relative to it
+(`../data`, `../cfgs`, `../output`, `../report`).
 
-Indy Autonomous Challenge (IAC):
-```
-1. deep_dynamics/data/LVMS_23_01_04_A.csv
-2. deep_dynamics/data/LVMS_23_01_04_B.csv
-3. deep_dynamics/data/Putnam_park2023_run2_1.csv
-4. deep_dynamics/data/Putnam_park2023_run4_1.csv
-5. deep_dynamics/data/Putnam_park2023_run4_2.csv
-```
 
-To convert data from Bayesrace to the format needed for training:
+---
 
-```
-cd tools/
-./bayesrace_parser.py {path to dataset} {historical horizon size}
-```
+## 2. Data
 
-Historical horizon size refers to the number of historical state and control input pairs used as features during training. The process is similar for IAC data:
+The raw recordings are in `deep_dynamics/data/` (from the upstream repository):
+
+| setting | train | test | history τ (DDM / DPM) |
+|---|---|---|---|
+| simulation (Bayesrace) | `DYN-PP-ETHZ` (Track 1) | `DYN-PP-ETHZMobil` (Track 2) | 5 / 10 |
+| real car (Indy Autonomous Challenge) | Putnam Park run2_1 + run4_2 | LVMS 2023-01-04 run B | 15 / 16 |
+
+The windowed `.npz` files are already included. To rebuild them:
 
 ```
-cd tools/
-./csv_parser.py {path to dataset} {historical horizon size}
+cd ../tools
+python3 bayesrace_parser.py ../data/DYN-PP-ETHZ.npz 5        # and 10, and the same for DYN-PP-ETHZMobil
+python3 csv_parser.py ../data/Putnam_park2023_run2_1.csv 15  # and 16; same for run4_2 and LVMS_23_01_04_B
+# real training set = the two Putnam recordings concatenated (13,907 windows; the paper reports 13,418)
+python3 merge_npz.py ../data/Putnam_train_15.npz ../data/Putnam_park2023_run2_1_15.npz ../data/Putnam_park2023_run4_2_15.npz
+python3 merge_npz.py ../data/Putnam_train_16.npz ../data/Putnam_park2023_run2_1_16.npz ../data/Putnam_park2023_run4_2_16.npz
+cd ../model
 ```
 
-The resulting file will be stored under `{path to dataset}_{historical_horizon_size}.npz`.
+The paper does not specify its real training subset; we use the two Putnam recordings whose size is closest to
+the reported one. 20% of the training windows are held out for validation (random split).
 
-## Model Configuration
+---
 
-Configurations for Deep Dynamics and the closely related [Deep Pacejka Model](https://arxiv.org/pdf/2207.07920.pdf) are provided under `deep_dynamics/cfgs/`. The items listed under `PARAMETERS` are the variables estimated by each model. The ground-truth coefficient values used for the Bayesrace simulator are displayed next to each coefficient (i.e. `Bf: 5.579` indicates the coefficient Bf was set to 5.579). The ground-truth values are only used for evaluation purposes, they are not accessible to the models during training. The Physics Guard layer requires ranges for the coefficients estimated by Deep Dynamics and can be specified with the `Min` and `Max` arguments.
+## 3. Experiments
 
-Certain properties for the vehicle are required for training. Provided under `VEHICLE_SPECS`, this includes the vehicle's mass and the distance from the vehicle's center of gravity (COG) to the front and rear axles (`lf` and `lr`). The Deep Pacejka Model also requires the vehicle's moment of inertia (`Iz`) is specified.
+Run names follow `{model}_{data}_{variant}_s{seed}`: `dd` = Deep Dynamics, `dp` = Deep Pacejka;
+`carry` / `reset` = GRU hidden state carried between batches (original code) / reset to zero (`--reset_hidden`).
+Checkpoints go to `../output/{config}/{run}/epoch_N.pth`, one file per improvement of the validation loss; the
+highest `N` is the selected model. Training logs go to `logs_seeds/{run}.log`.
 
-Under `MODEL`, the layers for each model can be specified. The `HORIZON` refers to the historical horizon of state and control inputs used as features. Under `LAYERS`, the input and hidden layers of the model can be specified. Lastly, the optimization parameters are provided under `OPTIMIZATION`.
+### 3.1 Reproduction and hidden-state initialization (`tab:reproduction`, `tab:carry_reset`)
 
-## Model Training
-
-To run an individual training experiment, use:
-
-```
-cd deep_dynamics/model/
-python3 train.py {path to cfg} {path to dataset} {name of experiment}
-```
-
-The optional flag `--log_wandb` can also be added to track results using the [Weights & Biases Platform](https://wandb.ai/site). Model weights will be stored under `../output/{name of experiment}` whenever the validation loss decreases below the previous minima.
-
-To run multiple trials in parallel for hyperparameter tuning, use:
+DDM and DPM, carry and reset, 3 seeds, with the published configs (`../cfgs/model/*.yaml`) and `train.py`:
 
 ```
-cd deep_dynamics/model/
-python3 tune_hyperparameters.py {path to cfg}
+./run_seeds.sh     # simulation (dd_ethz_*, dp_ethz_*) and LVMS-A-trained runs (dd_lvms_*, dp_lvms_*, not in the paper); 24 runs
+./run_putnam.sh    # real car, trained on Putnam (dd_putnam_*, dp_putnam_*); 12 runs, ~6 min each for DDM
+./eval_seeds.sh    # one-step and 15-step rollout RMSE of every run on its test file (evaluate_rollout.py)
+./eval_putnam.sh
+python3 summarize_seeds.py   # mean ± std over seeds -> seeds_summary.csv
 ```
 
-The desired dataset must be manually specified within `tune_hyperparameters.py` as well as the ranges for the hyperparameter tuning experiment. Trials are run using the [RayTune scheduler](https://docs.ray.io/en/latest/tune/index.html).
+`evaluate_rollout.py` reports the one-step RMSE and the RMSE after a 15-step rollout (0.30 s in simulation,
+0.60 s on real data), the short horizon of the paper.
 
-## Model Evaluation
-
-To evaluate an individual model, use:
-
-```
-cd deep_dynamics/model/
-python3 evaluate.py {path to cfg} {path to dataset} {path to model weights}
-```
-
-This will evaluate the model's RMSE and maximum error for the predicted state variables across the specified dataset. Additionally, the optional flag `--eval_coeffs` can be used to compare the mean and standard deviation of the model's internally estimated coefficients.
-
-To evaluate multiple trials from hyperparameter tuning, use:
+### 3.2 Coefficient estimation (`tab:coefficients`, simulation)
 
 ```
-cd deep_dynamics/model/
-python3 test_hyperparameters.py {path to cfg}
+python3 coeffs_seeds.py      # coefficients of every seeded sim run vs the simulator ground truth -> coeffs_*.csv
+python3 make_coeff_table.py  # -> results_coeffs.tex
 ```
 
-You can cite this work using:
+### 3.3 Long-horizon training methods
+
+Deep Dynamics trained on Putnam with `train_pushforward.py` (all with `--reset_hidden`, the config learning rate,
+and the checkpoint selected on a self-fed validation loss after r = 0, 1, 3, 7, … self-fed steps):
+
+| method | runs | flags |
+|---|---|---|
+| noise injection 1×, 3×, 10× | `dd_putnam_rwnoise_d{1,3,10}_s*` | `--unrolling 0 --noise_frac F --val_unrolling 31` |
+| pushforward K = 2, 4, 32, 64 | `dd_putnam_pfauthor_u{1,3,31,63}_pfsel_s*` | `--unrolling K-1` |
+| rollout training K = 2, 4, 32, 64 | `dd_putnam_rollpf_u{1,3,31,63}_s*` | `--unrolling K-1 --rollout_loss` |
+
+The standard-training baseline is `dd_putnam_reset_s*` from 3.1.
 
 ```
-@ARTICLE{10499707,
-  author={Chrosniak, John and Ning, Jingyun and Behl, Madhur},
-  journal={IEEE Robotics and Automation Letters}, 
-  title={Deep Dynamics: Vehicle Dynamics Modeling With a Physics-Constrained Neural Network for Autonomous Racing}, 
-  year={2024},
-  volume={9},
-  number={6},
-  pages={5292-5297},
-  keywords={Vehicle dynamics;Mathematical models;Tires;Solid modeling;Predictive models;Physics;Autonomous vehicles;Deep learning methods;model learning for control;dynamics},
-  doi={10.1109/LRA.2024.3388847}}
+./run_putnam_methods.sh   # 33 runs (11 settings x 3 seeds), 4 at a time; skips runs that already exist
 ```
 
-You can also read my Master's thesis on this work [here](https://libraetd.lib.virginia.edu/public_view/qr46r2095) :)
+
+### 3.4 Long-horizon evaluation, figures and table
+
+All long-horizon results use the same rollouts: 90 start points every 100 steps (4 s) along LVMS run B from
+t = 5 s, each started from the true history and rolled out for 1000 steps (40 s) on the model's own predictions
+of v_x, v_y and yaw rate, with the recorded throttle and steering. They are computed once and cached in
+`../output/analysis_physics/cache_putnam_lvmsB/`:
+
+```
+python3 putnam_rollout_cache.py                 # all runs, seeds 0, 1, 2 (each figure script also fills it on demand)
+python3 report_data_distribution.py             # Fig.: training vs test distribution  -> putnam_lvms_distribution
+python3 report_putnam_figure.py                 # Fig.: standard training               -> putnam_rollout_standard_v2
+python3 report_putnam_variants_figure.py        # Figs.: noise / pushforward / rollout  -> putnam_rollout_{noise,pushforward,rolltrain}_stdrange
+python3 report_putnam_spectra_figure.py         # Fig.: power spectra                    -> putnam_spectra_comparison (and per method)
+python3 report_cost_table.py                    # tab:cost, cost vs rollout stability 
+```
+
+Figures are written to `deep_dynamics/report/figures/` (PDF and PNG). 
+
+
+## 5. Changes to the upstream code
+
+- `train.py`: `--seed` (seeds initialization and batch order; the train/validation split always uses seed 0) and
+  `--reset_hidden` (zero GRU state for every training batch, matching validation, evaluation and MPC).
+  Without these flags it behaves as the original.
+- `models.py`, `build_network.py`: optional `GUARD_ACTIVATION` in the config (default: the original sigmoid).
+- `evaluate.py`, `mpc/`, `visualize/`: run on CPU (`map_location`, `.to(device)` instead of `.cuda()`).
+
+## References
+
+- J. Chrosniak, J. Ning, M. Behl, *Deep Dynamics: Vehicle Dynamics Modeling with a Physics-Constrained Neural Network for Autonomous Racing*, IEEE RA-L, 2024.
+- A. Sanchez-Gonzalez et al., *Learning to Simulate Complex Physics with Graph Networks*, ICML 2020.
+- J. Brandstetter, D. Worrall, M. Welling, *Message Passing Neural PDE Solvers*, ICLR 2022.

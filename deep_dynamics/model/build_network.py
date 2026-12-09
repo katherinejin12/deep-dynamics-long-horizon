@@ -4,6 +4,13 @@ import yaml
 import sys
 import torch
 
+class Softsign01(torch.nn.Module):
+    """Bounded like Sigmoid (output in (0, 1)) but saturates polynomially: 0.5 * (x / (1 + |x|) + 1).
+    Its gradient decays like 1/x^2 instead of exponentially, so large pre-activations do not freeze learning."""
+    def forward(self, x):
+        return 0.5 * (torch.nn.functional.softsign(x) + 1.0)
+
+
 string_to_torch = {
     # Layers
     "GRU" :  torch.nn.GRU,
@@ -14,6 +21,7 @@ string_to_torch = {
     "Mish": torch.nn.Mish,
     "Softplus": torch.nn.Softplus,
     "Sigmoid": torch.nn.Sigmoid,
+    "Softsign01": Softsign01,
     # Loss Functions
     "MSE" : torch.nn.MSELoss,
     "MAE" : torch.nn.SmoothL1Loss,

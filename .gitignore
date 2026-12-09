@@ -3,3 +3,7 @@ __pycache__/
 build/
 *.egg-info
 *.pkl
+
+deep_dynamics/output/
+deep_dynamics/model/wandb/
+.~*

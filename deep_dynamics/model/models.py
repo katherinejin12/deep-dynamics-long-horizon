@@ -150,7 +150,7 @@ class DeepDynamicsModel(ModelBase):
         class GuardLayer(nn.Module):
             def __init__(self, param_dict):
                 super().__init__()
-                guard_output = create_module("DENSE", param_dict["MODEL"]["LAYERS"][-1]["OUT_FEATURES"], param_dict["MODEL"]["HORIZON"], len(param_dict["PARAMETERS"]), activation="Sigmoid")
+                guard_output = create_module("DENSE", param_dict["MODEL"]["LAYERS"][-1]["OUT_FEATURES"], param_dict["MODEL"]["HORIZON"], len(param_dict["PARAMETERS"]), activation=param_dict["MODEL"].get("GUARD_ACTIVATION", "Sigmoid"))
                 self.guard_dense = guard_output[0]
                 self.guard_activation = guard_output[1]
                 self.coefficient_ranges = torch.zeros(len(param_dict["PARAMETERS"])).to(device)
@@ -211,7 +211,7 @@ class DeepDynamicsModelIAC(ModelBase):
         class GuardLayer(nn.Module):
             def __init__(self, param_dict):
                 super().__init__()
-                guard_output = create_module("DENSE", param_dict["MODEL"]["LAYERS"][-1]["OUT_FEATURES"], param_dict["MODEL"]["HORIZON"], len(param_dict["PARAMETERS"]), activation="Sigmoid")
+                guard_output = create_module("DENSE", param_dict["MODEL"]["LAYERS"][-1]["OUT_FEATURES"], param_dict["MODEL"]["HORIZON"], len(param_dict["PARAMETERS"]), activation=param_dict["MODEL"].get("GUARD_ACTIVATION", "Sigmoid"))
                 self.guard_dense = guard_output[0]
                 self.guard_activation = guard_output[1]
                 self.coefficient_ranges = torch.zeros(len(param_dict["PARAMETERS"])).to(device)

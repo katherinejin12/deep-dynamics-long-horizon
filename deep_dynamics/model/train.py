@@ -13,7 +13,7 @@ if torch.cuda.is_available():
 else:
     device = torch.device("cpu")
 
-def train(model, train_data_loader, val_data_loader, experiment_name, log_wandb, output_dir, project_name=None, use_ray_tune=False):
+def train(model, train_data_loader, val_data_loader, experiment_name, log_wandb, output_dir, project_name=None, use_ray_tune=False, reset_hidden=False):
     print("Starting experiment: {}".format(experiment_name))
     if log_wandb:
         if model.is_rnn:
@@ -39,13 +39,14 @@ def train(model, train_data_loader, val_data_loader, experiment_name, log_wandb,
             "batch_size" : model.param_dict["MODEL"]["OPTIMIZATION"]["BATCH_SIZE"],
             "timestamps" : model.param_dict["MODEL"]["HORIZON"],
             "architecture": architecture,
-            "gru_layers": gru_layers
+            "gru_layers": gru_layers,
+            "reset_hidden": reset_hidden
             }
         )
         wandb.watch(model, log='all')
     valid_loss_min = torch.inf
     model.train()
-    model.cuda()
+    model.to(device)
     weights = torch.tensor([1.0, 1.0, 1.0]).to(device)
     for i in range(model.epochs):
         train_steps = 0
@@ -55,7 +56,12 @@ def train(model, train_data_loader, val_data_loader, experiment_name, log_wandb,
         for inputs, labels, norm_inputs in train_data_loader:
             inputs, labels, norm_inputs = inputs.to(device), labels.to(device), norm_inputs.to(device)
             if model.is_rnn:
-                h = h.data
+                if reset_hidden:
+                    # Start every window from zero memory, matching validation, evaluate.py and MPC
+                    h = model.init_hidden(inputs.shape[0])
+                else:
+                    # Original behavior: carry the previous (shuffled, unrelated) batch's final memory
+                    h = h.data
             model.zero_grad()
             if model.is_rnn:
                 output, h, _ = model(inputs, norm_inputs, h)
@@ -118,9 +124,16 @@ if __name__ == "__main__":
     parser.add_argument("dataset", type=str, help="Dataset file")
     parser.add_argument("experiment_name", type=str, help="Name for experiment")
     parser.add_argument("--log_wandb", action='store_true', default=False, help="Log experiment in wandb")
+    parser.add_argument("--reset_hidden", action='store_true', default=False, help="Reset GRU hidden state to zero for every training batch (default: carry it over between batches, as in the original code)")
+    parser.add_argument("--seed", type=int, default=None, help="Seed for weight initialization and batch order (the train/val split always uses seed 0)")
     argcomplete.autocomplete(parser)
     args = parser.parse_args()
     argdict : dict = vars(args)
+    if argdict["seed"] is not None:
+        import random
+        random.seed(argdict["seed"])
+        np.random.seed(argdict["seed"])
+        torch.manual_seed(argdict["seed"])
     with open(argdict["model_cfg"], 'rb') as f:
         param_dict = yaml.load(f, Loader=yaml.SafeLoader)
     model = string_to_model[param_dict["MODEL"]["NAME"]](param_dict)
@@ -136,12 +149,17 @@ if __name__ == "__main__":
     else:
          print("Experiment already exists. Choose a different name")
          exit(0)
-    train_dataset, val_dataset = dataset.split(0.8)
-    train_data_loader = torch.utils.data.DataLoader(train_dataset, batch_size=model.batch_size, shuffle=True, drop_last=True)
+    train_dataset, val_dataset = dataset.split(0.8)  # calls torch.manual_seed(0) internally
+    # Give the shuffle its own generator, otherwise batch order is always seed 0 after split()
+    shuffle_gen = None  # no seed: keep the original behavior (global RNG)
+    if argdict["seed"] is not None:
+        shuffle_gen = torch.Generator()
+        shuffle_gen.manual_seed(argdict["seed"])
+    train_data_loader = torch.utils.data.DataLoader(train_dataset, batch_size=model.batch_size, shuffle=True, drop_last=True, generator=shuffle_gen)
     val_data_loader = torch.utils.data.DataLoader(val_dataset, batch_size=model.batch_size, shuffle=False)
     with open(os.path.join(output_dir, "scaler.pkl"), "wb") as f:
         pickle.dump(dataset.scaler, f)
-    train(model, train_data_loader, val_data_loader, argdict["experiment_name"], argdict["log_wandb"], output_dir)
+    train(model, train_data_loader, val_data_loader, argdict["experiment_name"], argdict["log_wandb"], output_dir, reset_hidden=argdict["reset_hidden"])
         
 
     
