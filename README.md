@@ -105,7 +105,10 @@ The standard-training baseline is `dd_putnam_reset_s*` from 3.1.
 ```
 ./run_putnam_methods.sh   # 33 runs (11 settings x 3 seeds), 4 at a time; skips runs that already exist
 ```
-
+**Pretrained models.** To skip training, download `checkpoints.zip` from the
+[v1.0 release](https://github.com/katherinejin12/deep-dynamics-long-horizon/releases/tag/v1.0)
+and unzip it inside `deep_dynamics/`. It contains the selected checkpoint and scaler of every
+model in the report, so you can go directly to the evaluation and figure scripts.
 
 ### 3.4 Long-horizon evaluation, figures and table
 
@@ -133,6 +136,7 @@ Figures are written to `deep_dynamics/report/figures/` (PDF and PNG).
   Without these flags it behaves as the original.
 - `models.py`, `build_network.py`: optional `GUARD_ACTIVATION` in the config (default: the original sigmoid).
 - `evaluate.py`, `mpc/`, `visualize/`: run on CPU (`map_location`, `.to(device)` instead of `.cuda()`).
+
 
 ## References
 
